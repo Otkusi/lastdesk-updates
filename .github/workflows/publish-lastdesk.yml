@@ -1,0 +1,63 @@
+name: Publish LastDesk installer
+
+on:
+  push:
+    branches: [main]
+    paths: [release-automation/request.json]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lastdesk-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Otkusi/lastdesk-updates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify the installer and publish the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GH_REPO/contents/release-automation/request.json?ref=$GITHUB_SHA" \
+            --jq .content | base64 --decode > release-request.json
+
+          version=$(jq -er .version release-request.json)
+          checksum=$(jq -er .sha256 release-request.json)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$checksum" =~ ^[a-f0-9]{64}$ ]]
+          tag="v$version"
+          installer="LastDesk-Setup.exe"
+
+          release=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.tag_name == \"$tag\")")
+          jq -e '.draft == true and .prerelease == false' <<< "$release" > /dev/null
+          release_id=$(jq -er .id <<< "$release")
+          latest=$(gh release list --limit 50 --json tagName,isLatest \
+            --jq '.[] | select(.isLatest) | .tagName')
+          if [[ -n "$latest" ]]; then
+            [[ "$tag" != "$latest" && "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" == "$tag" ]]
+          fi
+
+          curl -fsS --proto '=https' --max-filesize 536870912 --max-time 180 --retry 3 \
+            "https://lastdesk-download.lastdesk-duels.workers.dev/$version/$installer" \
+            -o "$installer"
+          printf '%s  %s\n' "$checksum" "$installer" | sha256sum --check
+          size=$(stat -c '%s' "$installer")
+
+          # Keep the draft private if the upload fails or the asset differs from the verified build.
+          if [[ "$(jq '.assets | length' <<< "$release")" -eq 0 ]]; then
+            gh release upload "$tag" "$installer" --repo "$GH_REPO"
+          fi
+          gh api "repos/$GH_REPO/releases/$release_id" | jq -e \
+            --arg name "$installer" --arg digest "sha256:$checksum" --argjson size "$size" \
+            '.assets | length == 1 and
+              .[0].name == $name and .[0].digest == $digest and .[0].size == $size' > /dev/null
+          gh release edit "$tag" --repo "$GH_REPO" --draft=false --latest
