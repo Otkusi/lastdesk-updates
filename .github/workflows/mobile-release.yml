@@ -1,0 +1,37 @@
+name: Publish verified LastDesk builds
+on:
+  push:
+    branches: [builds]
+    paths: ['*/SHA256SUMS', '.github/workflows/mobile-release.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for d in $(ls -d [0-9]*.[0-9]*.[0-9]* | sort -V); do
+            [[ "$d" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            (cd "$d"; sha256sum -c SHA256SUMS)
+            tag=v$d
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --target "$GITHUB_SHA" --draft --title "LastDesk $d" --notes "LastDesk $d • Android ARM64. Для Windows x64 выберите LastDesk-Setup.exe, если он есть в списке."
+            fi
+            for file in "$d"/LastDesk*; do
+              name=$(basename "$file")
+              if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+                gh release upload "$tag" "$file"
+              fi
+              gh release view "$tag" --json assets --jq '.assets[].digest' | grep -Fx "sha256:$(sha256sum "$file" | cut -d" " -f1)"
+            done
+            if [[ $(gh release view "$tag" --json isDraft -q .isDraft) == true ]]; then
+              gh release edit "$tag" --draft=false --latest
+            fi
+          done
